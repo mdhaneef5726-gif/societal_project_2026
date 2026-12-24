@@ -1,0 +1,19 @@
+# Intermediate compiler objects (keep prebuilt build/servo_arm.elf & .bin)
+build/*.o
+build/*.d
+build/*.lst
+build/*.map
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+/SERVO/
+

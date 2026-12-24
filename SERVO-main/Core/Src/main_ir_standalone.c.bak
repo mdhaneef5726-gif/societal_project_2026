@@ -1,0 +1,973 @@
+/**
+ * @file    main.c
+ * @brief   4-servo robotic arm for NUCLEO-F401RE / NUCLEO-F446RE.
+ *          Same logic as the ESP32 sketch, written with STM32 HAL.
+ *
+ *          Commands are accepted on USART2 (USB, ST-LINK COM port) and
+ *          USART1 (wireless bridge: D8 = PA9 TX, D2 = PA10 RX), 115200 baud.
+ *
+ *          This file sets up its own pins. It does not need servo.c or
+ *          uart_cmd.c.
+ */
+
+#include "main.h"
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ============================================
+ * PIN CONFIGURATION
+ * ============================================ */
+
+#define BASE_PORT       GPIOB
+#define BASE_PIN        GPIO_PIN_10     /* D6  - TIM2 CH3 */
+#define SHOULDER_PORT   GPIOB
+#define SHOULDER_PIN    GPIO_PIN_4      /* D5  - TIM3 CH1 */
+#define ELBOW_PORT      GPIOC
+#define ELBOW_PIN       GPIO_PIN_7      /* D9  - TIM3 CH2 */
+#define JAW_PORT        GPIOB
+#define JAW_PIN         GPIO_PIN_6      /* D10 - TIM4 CH1 */
+
+#define IR_PORT         GPIOA
+#define IR_LEFT_PIN     GPIO_PIN_0      /* A0 */
+#define IR_RIGHT_PIN    GPIO_PIN_1      /* A1 */
+
+#define BUZZER_PORT     GPIOA
+#define BUZZER_PIN      GPIO_PIN_8      /* D7 */
+
+/* ============================================
+ * IR SENSOR, BUZZER AND AVOIDANCE SETTINGS
+ * ============================================ */
+
+#define IR_DETECTED     GPIO_PIN_RESET  /* most IR modules give LOW on object */
+#define BUZZER_ON       GPIO_PIN_SET    /* use RESET for an active-low buzzer */
+#define BUZZER_OFF      GPIO_PIN_RESET
+
+static const float AVOID_ANGLE = 30.0f;      /* base moves this far away */
+static const int MAX_AVOID_TRIES = 2;        /* then stop and wait */
+static const uint32_t IR_CONFIRM_TIME = 40;  /* noise filter (ms) */
+static const uint32_t BEEP_TIME = 150;       /* beep on/off time (ms) */
+
+typedef enum { NORMAL, BACKING_AWAY, PASSING, WAITING } AvoidState;
+
+static AvoidState avoidState = NORMAL;
+static float avoidBase = 0.0f;
+static int avoidTries = 0;
+
+static bool leftObject = false;
+static bool rightObject = false;
+
+/* ============================================
+ * SERVOS
+ * ============================================ */
+
+/* These names are kept so that stm32f4xx_it.c still builds */
+TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
+TIM_HandleTypeDef htim4;
+
+UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart2;
+
+typedef struct {
+    TIM_HandleTypeDef *timer;
+    uint32_t channel;
+    int minPulse;   /* microseconds at 0 degrees   */
+    int maxPulse;   /* microseconds at 180 degrees */
+} Servo;
+
+static const Servo baseServo     = { &htim2, TIM_CHANNEL_3,  500, 2500 };
+static const Servo shoulderServo = { &htim3, TIM_CHANNEL_1,  500, 2500 };
+static const Servo elbowServo    = { &htim3, TIM_CHANNEL_2,  500, 2500 };
+static const Servo jawServo      = { &htim4, TIM_CHANNEL_1, 1000, 2000 };
+
+/* ============================================
+ * INITIAL POSITIONS
+ * ============================================ */
+
+static float basePos = 70.0f;
+static float shoulderPos = 150.0f;
+static float elbowPos = 170.0f;
+
+static float baseTarget = 70.0f;
+static float shoulderTarget = 150.0f;
+static float elbowTarget = 170.0f;
+
+/* ============================================
+ * BASE, SHOULDER AND ELBOW ANGLES
+ * ============================================ */
+
+static const float BASE_LEFT = 170.0f;
+static const float BASE_RIGHT = 0.0f;
+static const float BASE_CENTER = 70.0f;
+
+static const float SHOULDER_UP = 90.0f;      /* was 120 */
+static const float SHOULDER_DOWN = 150.0f;
+
+static const float ELBOW_UP = 120.0f;
+/* Elbow angle that makes the forearm straight with the upper arm.
+ * Find it with the + and - keys, then type it here. */
+static const float ELBOW_STRAIGHT = 170.0f;
+
+/* ============================================
+ * SMOOTH MOVEMENT SETTINGS
+ * ============================================ */
+
+static const uint32_t MOVE_INTERVAL = 20;
+
+static const float MAX_STEP = 1.0f;
+static const float RESPONSE = 0.12f;
+
+/* Faster version used only for the base rotation */
+static const float BASE_MAX_STEP = 2.0f;     /* higher = faster rotation */
+static const float BASE_RESPONSE = 0.15f;
+
+static uint32_t previousMoveTime = 0;
+
+/* ============================================
+ * JAW 360 DEGREE SETTINGS
+ * ============================================ */
+
+static const int JAW_OPEN = 120;
+static const int JAW_CLOSE = 60;
+static const int JAW_STOP = 90;
+
+static const uint32_t JAW_OPEN_TIME = 300;
+static const uint32_t JAW_CLOSE_TIME = 300;
+
+static uint32_t jawStartTime = 0;
+static uint32_t jawDuration = 0;
+
+static bool jawRunning = false;
+static bool jawIsOpen = false;
+
+/* ============================================
+ * POWER CUT RECOVERY SETTINGS
+ * ============================================ */
+
+static const uint32_t SAVE_INTERVAL = 500;
+
+/* The last flash sector (128 KB) of the F401RE / F446RE stores the position.
+ * Each save uses the next free 4 bytes, so the flash does not wear out. */
+#ifndef SAVE_ADDRESS
+#define SAVE_ADDRESS    0x08060000U
+#endif
+#define SAVE_SECTOR     FLASH_SECTOR_7
+#define SAVE_SLOTS      (0x20000U / 4U)
+#define EMPTY_SLOT      0xFFFFFFFFU
+
+static uint32_t nextSlot = 0;
+static uint32_t lastRecord = EMPTY_SLOT;
+
+/* ============================================
+ * RETURN ANGLES AFTER POWER COMES BACK (change these)
+ * ============================================ */
+
+static const float RETURN_BASE = 70.0f;       /* 0 to 170 */
+static const float RETURN_SHOULDER = 100.0f;  /* 90 (up) to 150 (down) */
+static const float RETURN_ELBOW = 130.0f;     /* W uses 120, S uses 170 */
+
+/* ============================================
+ * SERIAL (both ports)
+ * ============================================ */
+
+#define RX_SIZE 128U
+
+static char rxBuffer[RX_SIZE];
+static uint32_t rxHead = 0;
+static uint32_t rxTail = 0;
+
+/* Moves a received byte (if any) into the buffer */
+static void serial_poll_port(USART_TypeDef *port)
+{
+    uint32_t status = port->SR;
+
+    if (status & (USART_SR_RXNE | USART_SR_ORE | USART_SR_NE | USART_SR_FE)) {
+        char c = (char)port->DR;    /* reading DR also clears error flags */
+        uint32_t next = (rxHead + 1U) % RX_SIZE;
+
+        if ((status & USART_SR_RXNE) &&
+            !(status & (USART_SR_NE | USART_SR_FE)) &&
+            next != rxTail) {
+            rxBuffer[rxHead] = c;
+            rxHead = next;
+        }
+    }
+}
+
+static void serial_poll(void)
+{
+    serial_poll_port(USART2);
+    serial_poll_port(USART1);
+}
+
+static bool serial_read(char *c)
+{
+    serial_poll();
+
+    if (rxTail == rxHead)
+        return false;
+
+    *c = rxBuffer[rxTail];
+    rxTail = (rxTail + 1U) % RX_SIZE;
+    return true;
+}
+
+static void serial_send(USART_TypeDef *port, const char *text)
+{
+    while (*text) {
+        while (!(port->SR & USART_SR_TXE))
+            serial_poll();          /* don't miss commands while printing */
+        port->DR = (uint8_t)*text++;
+    }
+}
+
+static void serial_println(const char *text)
+{
+    serial_send(USART2, text);
+    serial_send(USART2, "\r\n");
+    serial_send(USART1, text);
+    serial_send(USART1, "\r\n");
+}
+
+static void print_angle(const char *name, float angle)
+{
+    char line[32];
+
+    snprintf(line, sizeof(line), "%s: %d DEG", name, (int)(angle + 0.5f));
+    serial_println(line);
+}
+
+/* ============================================
+ * SERVO OUTPUT
+ * ============================================ */
+
+static uint32_t servo_pulse(const Servo *servo, int angle)
+{
+    if (angle < 0)
+        angle = 0;
+    if (angle > 180)
+        angle = 180;
+
+    return (uint32_t)(servo->minPulse +
+                      angle * (servo->maxPulse - servo->minPulse) / 180);
+}
+
+static void servo_write(const Servo *servo, int angle)
+{
+    __HAL_TIM_SET_COMPARE(servo->timer, servo->channel,
+                          servo_pulse(servo, angle));
+}
+
+/* Starts the signal directly at 'angle' (no jump to the middle first) */
+static void servo_attach(const Servo *servo, GPIO_TypeDef *port,
+                         uint16_t pin, uint8_t alternate, int angle)
+{
+    TIM_OC_InitTypeDef output = {0};
+    GPIO_InitTypeDef gpio = {0};
+
+    output.OCMode     = TIM_OCMODE_PWM1;
+    output.Pulse      = servo_pulse(servo, angle);
+    output.OCPolarity = TIM_OCPOLARITY_HIGH;
+    output.OCFastMode = TIM_OCFAST_DISABLE;
+    if (HAL_TIM_PWM_ConfigChannel(servo->timer, &output, servo->channel) != HAL_OK) {
+        Error_Handler();
+    }
+
+    gpio.Pin       = pin;
+    gpio.Mode      = GPIO_MODE_AF_PP;
+    gpio.Pull      = GPIO_NOPULL;
+    gpio.Speed     = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = alternate;
+    HAL_GPIO_Init(port, &gpio);
+
+    HAL_TIM_PWM_Start(servo->timer, servo->channel);
+}
+
+/* 50 Hz timer, 1 count = 1 microsecond */
+static void servo_timer_init(TIM_HandleTypeDef *timer, TIM_TypeDef *instance)
+{
+    timer->Instance = instance;
+    /* APB1 timers run at twice PCLK1 with the clock setup below */
+    timer->Init.Prescaler         = (HAL_RCC_GetPCLK1Freq() * 2U) / 1000000U - 1U;
+    timer->Init.CounterMode       = TIM_COUNTERMODE_UP;
+    timer->Init.Period            = 20000U - 1U;
+    timer->Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    timer->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+    if (HAL_TIM_PWM_Init(timer) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/* ============================================
+ * SMOOTH POSITION CALCULATION
+ * ============================================ */
+
+static float limit_value(float value, float low, float high)
+{
+    if (value < low)
+        return low;
+    if (value > high)
+        return high;
+    return value;
+}
+
+static float smoothStep(float current, float target,
+                        float response, float maxStep)
+{
+    float difference = target - current;
+
+    if (fabsf(difference) < 0.5f) {
+        return target;
+    }
+
+    return current + limit_value(difference * response, -maxStep, maxStep);
+}
+
+static float smoothMovement(float current, float target)
+{
+    return smoothStep(current, target, RESPONSE, MAX_STEP);
+}
+
+static float smoothBase(float current, float target)
+{
+    return smoothStep(current, target, BASE_RESPONSE, BASE_MAX_STEP);
+}
+
+/* ============================================
+ * IR SENSORS
+ * ============================================ */
+
+/* Returns true only if the object is seen for IR_CONFIRM_TIME */
+static bool readIR(uint16_t pin, uint32_t *seenSince)
+{
+    if (HAL_GPIO_ReadPin(IR_PORT, pin) != IR_DETECTED) {
+        *seenSince = 0;
+        return false;
+    }
+
+    if (*seenSince == 0)
+        *seenSince = HAL_GetTick();
+
+    return HAL_GetTick() - *seenSince >= IR_CONFIRM_TIME;
+}
+
+static void updateSensors(void)
+{
+    static uint32_t leftSince = 0;
+    static uint32_t rightSince = 0;
+
+    bool left = readIR(IR_LEFT_PIN, &leftSince);
+    bool right = readIR(IR_RIGHT_PIN, &rightSince);
+
+    if (left && !leftObject)
+        serial_println("OBJECT DETECTED ON LEFT");
+
+    if (right && !rightObject)
+        serial_println("OBJECT DETECTED ON RIGHT");
+
+    leftObject = left;
+    rightObject = right;
+}
+
+/* ============================================
+ * BUZZER (beeps while any object is detected)
+ * ============================================ */
+
+static void updateBuzzer(void)
+{
+    bool beep = (leftObject || rightObject)
+                && (HAL_GetTick() / BEEP_TIME) % 2 == 0;
+
+    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, beep ? BUZZER_ON : BUZZER_OFF);
+}
+
+/* ============================================
+ * OBSTACLE AVOIDANCE
+ * ============================================ */
+
+static bool reached(float current, float target)
+{
+    return fabsf(target - current) < 0.5f;
+}
+
+static void resetAvoidance(void)
+{
+    avoidState = NORMAL;
+    avoidTries = 0;
+}
+
+static void waitForClear(void)
+{
+    avoidState = WAITING;
+    serial_println("PATH BLOCKED - WAITING");
+}
+
+static void startAvoid(void)
+{
+    /* Objects on both sides, or too many tries: stop */
+    if ((leftObject && rightObject) || avoidTries >= MAX_AVOID_TRIES) {
+        waitForClear();
+        return;
+    }
+
+    avoidTries++;
+
+    /* Left = bigger angle, so move away by reducing it */
+    float offset = leftObject ? -AVOID_ANGLE : AVOID_ANGLE;
+
+    avoidBase = limit_value(basePos + offset, BASE_RIGHT, BASE_LEFT);
+
+    avoidState = BACKING_AWAY;
+
+    serial_println("MOVING AWAY AND LIFTING ARM");
+}
+
+/* Is there an object on the side the base is heading to?
+ * If the base is not turning, either side counts. */
+static bool pathBlocked(void)
+{
+    float difference = baseTarget - basePos;
+
+    return (leftObject && difference > -0.5f) ||
+           (rightObject && difference < 0.5f);
+}
+
+/* ============================================
+ * UPDATE ALL ARM MOTORS
+ * ============================================ */
+
+static void updateArm(void)
+{
+    if (HAL_GetTick() - previousMoveTime < MOVE_INTERVAL)
+        return;
+
+    previousMoveTime = HAL_GetTick();
+
+    bool moving = !reached(basePos, baseTarget) ||
+                  !reached(shoulderPos, shoulderTarget) ||
+                  !reached(elbowPos, elbowTarget);
+
+    /* Decide what to do */
+    switch (avoidState) {
+
+    case NORMAL:
+        if (!moving)
+            avoidTries = 0;
+        else if (pathBlocked())
+            startAvoid();
+        break;
+
+    case BACKING_AWAY:
+        /* Something on the side we are backing into */
+        if ((avoidBase < basePos - 0.5f && rightObject) ||
+            (avoidBase > basePos + 0.5f && leftObject)) {
+            waitForClear();
+        }
+        else if (reached(basePos, avoidBase) &&
+                 reached(shoulderPos, SHOULDER_UP) &&
+                 reached(elbowPos, ELBOW_UP)) {
+            avoidState = PASSING;
+            serial_println("GOING TO DESTINATION");
+        }
+        break;
+
+    case PASSING:
+        if (reached(basePos, baseTarget))
+            avoidState = NORMAL;
+        else if (pathBlocked())
+            startAvoid();
+        break;
+
+    case WAITING:
+        if (!leftObject && !rightObject) {
+            resetAvoidance();
+            serial_println("PATH CLEAR - CONTINUING");
+        }
+        break;
+    }
+
+    /* Choose where the motors should go now.
+     * baseTarget etc. always remain the final destination. */
+    float goalBase = baseTarget;
+    float goalShoulder = shoulderTarget;
+    float goalElbow = elbowTarget;
+
+    if (avoidState == BACKING_AWAY) {
+        goalBase = avoidBase;
+        goalShoulder = SHOULDER_UP;
+        goalElbow = ELBOW_UP;
+    }
+    else if (avoidState == PASSING) {
+        goalShoulder = SHOULDER_UP;
+        goalElbow = ELBOW_UP;
+    }
+    else if (avoidState == WAITING) {
+        goalBase = basePos;
+        goalShoulder = shoulderPos;
+        goalElbow = elbowPos;
+    }
+
+    basePos = smoothBase(basePos, goalBase);
+    shoulderPos = smoothMovement(shoulderPos, goalShoulder);
+    elbowPos = smoothMovement(elbowPos, goalElbow);
+
+    servo_write(&baseServo, (int)(basePos + 0.5f));
+    servo_write(&shoulderServo, (int)(shoulderPos + 0.5f));
+    servo_write(&elbowServo, (int)(elbowPos + 0.5f));
+}
+
+/* ============================================
+ * JAW CONTROL
+ * ============================================ */
+
+static void moveJaw(bool open)
+{
+    if (jawRunning || jawIsOpen == open)
+        return;
+
+    jawIsOpen = open;
+    jawRunning = true;
+
+    jawStartTime = HAL_GetTick();
+
+    jawDuration = open ? JAW_OPEN_TIME : JAW_CLOSE_TIME;
+
+    servo_write(&jawServo, open ? JAW_OPEN : JAW_CLOSE);
+
+    serial_println(open ? "JAW OPENING" : "JAW CLOSING");
+}
+
+static void updateJaw(void)
+{
+    if (!jawRunning)
+        return;
+
+    if (HAL_GetTick() - jawStartTime >= jawDuration) {
+
+        servo_write(&jawServo, JAW_STOP);
+
+        jawRunning = false;
+
+        serial_println("JAW STOPPED");
+    }
+}
+
+/* ============================================
+ * BASE MOVEMENT
+ * ============================================ */
+
+static void moveLeft(void)
+{
+    baseTarget = BASE_LEFT;
+    serial_println("BASE LEFT - 170 DEG");
+}
+
+static void moveRight(void)
+{
+    baseTarget = BASE_RIGHT;
+    serial_println("BASE RIGHT - 0 DEG");
+}
+
+static void moveCenter(void)
+{
+    baseTarget = BASE_CENTER;
+    serial_println("BASE CENTER - 70 DEG");
+}
+
+/* ============================================
+ * ARM UP / ARM DOWN / HOME / ELBOW ADJUST
+ * ============================================ */
+
+static void moveUp(void)
+{
+    shoulderTarget = SHOULDER_UP;
+    elbowTarget = ELBOW_UP;
+
+    moveJaw(false);
+
+    serial_println("ARM MOVING UP");
+    print_angle("SHOULDER", SHOULDER_UP);
+    print_angle("ELBOW", ELBOW_UP);
+    serial_println("JAW: CLOSING");
+}
+
+static void moveDown(void)
+{
+    shoulderTarget = SHOULDER_DOWN;
+    elbowTarget = ELBOW_STRAIGHT;
+
+    moveJaw(true);
+
+    serial_println("ARM MOVING DOWN");
+    print_angle("SHOULDER", SHOULDER_DOWN);
+    print_angle("ELBOW", ELBOW_STRAIGHT);
+    serial_println("JAW: OPENING");
+}
+
+static void homePosition(void)
+{
+    baseTarget = BASE_CENTER;
+    shoulderTarget = SHOULDER_DOWN;
+    elbowTarget = ELBOW_STRAIGHT;
+
+    moveJaw(false);
+
+    serial_println("RETURNING TO HOME");
+}
+
+static void nudgeElbow(float step)
+{
+    elbowTarget = limit_value(elbowTarget + step, 0.0f, 180.0f);
+    print_angle("ELBOW", elbowTarget);
+}
+
+static void moveToReturnPosition(void)
+{
+    baseTarget = RETURN_BASE;
+    shoulderTarget = RETURN_SHOULDER;
+    elbowTarget = RETURN_ELBOW;
+
+    moveJaw(false);   /* close the jaw */
+
+    serial_println("POWER BACK - GOING TO RETURN POSITION");
+}
+
+/* ============================================
+ * SAVE AND LOAD LAST POSITION
+ * ============================================ */
+
+/* 4 bytes: base, shoulder, elbow, (jaw bit + check number) */
+static uint32_t pack_record(uint32_t base, uint32_t shoulder,
+                            uint32_t elbow, bool jawOpen)
+{
+    uint32_t check = (base + shoulder + elbow + 0x2AU) & 0x7FU;
+
+    return base | (shoulder << 8) | (elbow << 16) |
+           (((jawOpen ? 0x80U : 0U) | check) << 24);
+}
+
+static bool record_is_good(uint32_t record)
+{
+    uint32_t base = record & 0xFFU;
+    uint32_t shoulder = (record >> 8) & 0xFFU;
+    uint32_t elbow = (record >> 16) & 0xFFU;
+
+    return base <= 180U && shoulder <= 180U && elbow <= 180U &&
+           record == pack_record(base, shoulder, elbow,
+                                 (record & 0x80000000U) != 0U);
+}
+
+static void write_record(uint32_t record, bool eraseFirst)
+{
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t badSector = 0;
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR |
+                           FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+                           FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+
+    if (eraseFirst || nextSlot >= SAVE_SLOTS) {
+        erase.TypeErase    = FLASH_TYPEERASE_SECTORS;
+        erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+        erase.Sector       = SAVE_SECTOR;
+        erase.NbSectors    = 1;
+        if (HAL_FLASHEx_Erase(&erase, &badSector) == HAL_OK) {
+            nextSlot = 0;
+        }
+    }
+
+    if (nextSlot < SAVE_SLOTS && record != EMPTY_SLOT) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                              SAVE_ADDRESS + nextSlot * 4U, record) == HAL_OK) {
+            lastRecord = record;
+        }
+        nextSlot++;
+    }
+
+    HAL_FLASH_Lock();
+}
+
+/* Writes to flash only when something has changed */
+static void savePosition(void)
+{
+    static uint32_t lastSave = 0;
+
+    if (HAL_GetTick() - lastSave < SAVE_INTERVAL)
+        return;
+
+    lastSave = HAL_GetTick();
+
+    uint32_t record = pack_record((uint32_t)(basePos + 0.5f),
+                                  (uint32_t)(shoulderPos + 0.5f),
+                                  (uint32_t)(elbowPos + 0.5f),
+                                  jawIsOpen);
+
+    if (record != lastRecord)
+        write_record(record, false);
+}
+
+/* Restores where the arm was when power went off */
+static void loadPosition(void)
+{
+    const volatile uint32_t *slots = (const volatile uint32_t *)SAVE_ADDRESS;
+
+    basePos = BASE_CENTER;
+    shoulderPos = SHOULDER_DOWN;
+    elbowPos = ELBOW_STRAIGHT;
+    jawIsOpen = false;
+
+    nextSlot = 0;
+    while (nextSlot < SAVE_SLOTS && slots[nextSlot] != EMPTY_SLOT)
+        nextSlot++;
+
+    for (uint32_t i = nextSlot; i > 0; i--) {
+        uint32_t record = slots[i - 1U];
+
+        if (record_is_good(record)) {
+            lastRecord = record;
+            basePos = (float)(record & 0xFFU);
+            shoulderPos = (float)((record >> 8) & 0xFFU);
+            elbowPos = (float)((record >> 16) & 0xFFU);
+            jawIsOpen = (record & 0x80000000U) != 0U;
+            break;
+        }
+    }
+
+    /* Erasing takes 1-2 seconds, so do it now, before the arm moves */
+    if (nextSlot > SAVE_SLOTS / 2U)
+        write_record(lastRecord, true);
+
+    /* Stay at this position after a restart */
+    baseTarget = basePos;
+    shoulderTarget = shoulderPos;
+    elbowTarget = elbowPos;
+}
+
+/* ============================================
+ * HARDWARE SETUP
+ * ============================================ */
+
+static void uart_init(UART_HandleTypeDef *uart, USART_TypeDef *instance)
+{
+    uart->Instance          = instance;
+    uart->Init.BaudRate     = 115200;
+    uart->Init.WordLength   = UART_WORDLENGTH_8B;
+    uart->Init.StopBits     = UART_STOPBITS_1;
+    uart->Init.Parity       = UART_PARITY_NONE;
+    uart->Init.Mode         = UART_MODE_TX_RX;
+    uart->Init.HwFlowCtl    = UART_HWCONTROL_NONE;
+    uart->Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(uart) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+static void hardware_init(void)
+{
+    GPIO_InitTypeDef gpio = {0};
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_USART1_CLK_ENABLE();
+    __HAL_RCC_USART2_CLK_ENABLE();
+    __HAL_RCC_TIM2_CLK_ENABLE();
+    __HAL_RCC_TIM3_CLK_ENABLE();
+    __HAL_RCC_TIM4_CLK_ENABLE();
+
+    uart_init(&huart2, USART2);
+    uart_init(&huart1, USART1);
+
+    /* USART2: PA2 TX, PA3 RX    USART1: PA9 TX, PA10 RX
+     * Pull-up keeps an unconnected RX pin quiet. */
+    gpio.Pin       = GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_9 | GPIO_PIN_10;
+    gpio.Mode      = GPIO_MODE_AF_PP;
+    gpio.Pull      = GPIO_PULLUP;
+    gpio.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = GPIO_AF7_USART2;   /* AF7 is used for USART1 too */
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    /* IR sensor inputs */
+    gpio.Pin       = IR_LEFT_PIN | IR_RIGHT_PIN;
+    gpio.Mode      = GPIO_MODE_INPUT;
+    gpio.Pull      = GPIO_NOPULL;
+    gpio.Speed     = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = 0;
+    HAL_GPIO_Init(IR_PORT, &gpio);
+
+    /* Buzzer output, off */
+    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, BUZZER_OFF);
+    gpio.Pin  = BUZZER_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    HAL_GPIO_Init(BUZZER_PORT, &gpio);
+}
+
+/* ============================================
+ * SETUP
+ * ============================================ */
+
+static void setup(void)
+{
+    hardware_init();
+
+    loadPosition();
+
+    servo_timer_init(&htim2, TIM2);
+    servo_timer_init(&htim3, TIM3);
+    servo_timer_init(&htim4, TIM4);
+
+    /* Start from the last saved position (no sudden jump) */
+    servo_attach(&baseServo, BASE_PORT, BASE_PIN,
+                 GPIO_AF1_TIM2, (int)basePos);
+    servo_attach(&shoulderServo, SHOULDER_PORT, SHOULDER_PIN,
+                 GPIO_AF2_TIM3, (int)shoulderPos);
+    servo_attach(&elbowServo, ELBOW_PORT, ELBOW_PIN,
+                 GPIO_AF2_TIM3, (int)elbowPos);
+    servo_attach(&jawServo, JAW_PORT, JAW_PIN,
+                 GPIO_AF2_TIM4, JAW_STOP);
+
+    HAL_Delay(1000);
+
+    serial_println("");
+    serial_println("================================");
+    serial_println(" STM32 ROBOTIC ARM READY");
+    serial_println("================================");
+
+    serial_println("A = BASE LEFT (170)");
+    serial_println("D = BASE RIGHT (0)");
+    serial_println("C = BASE CENTER (70)");
+    serial_println("W = ARM UP");
+    serial_println("S = ARM DOWN");
+    serial_println("X = HOME");
+    serial_println("+ / - = ELBOW 5 DEG");
+
+    /* Power is back: go to the return position */
+    moveToReturnPosition();
+}
+
+/* ============================================
+ * MAIN LOOP
+ * ============================================ */
+
+static void loop(void)
+{
+    char command;
+
+    while (serial_read(&command)) {
+
+        /* A new command cancels the old avoidance */
+        if (command != '\0' && strchr("AaDdCcWwSsXx+-", command))
+            resetAvoidance();
+
+        switch (command) {
+
+        case 'A':
+        case 'a':
+            moveLeft();
+            break;
+
+        case 'D':
+        case 'd':
+            moveRight();
+            break;
+
+        case 'C':
+        case 'c':
+            moveCenter();
+            break;
+
+        case 'W':
+        case 'w':
+            moveUp();
+            break;
+
+        case 'S':
+        case 's':
+            moveDown();
+            break;
+
+        case 'X':
+        case 'x':
+            homePosition();
+            break;
+
+        case '+':
+            nudgeElbow(5);
+            break;
+
+        case '-':
+            nudgeElbow(-5);
+            break;
+        }
+    }
+
+    updateSensors();
+    updateBuzzer();
+    updateArm();
+    updateJaw();
+    savePosition();
+}
+
+/* ============================================
+ * PROGRAM START
+ * ============================================ */
+
+void SystemClock_Config(void);
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    setup();
+
+    while (1) {
+        loop();
+    }
+}
+
+/* Same clock setup as your project (84 MHz) */
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE2);
+
+    RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState            = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState        = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource       = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM            = 16;
+    RCC_OscInitStruct.PLL.PLLN            = 336;
+    RCC_OscInitStruct.PLL.PLLP            = RCC_PLLP_DIV4;
+    RCC_OscInitStruct.PLL.PLLQ            = 4;
+#ifdef STM32F446xx
+    RCC_OscInitStruct.PLL.PLLR            = 2;
+#endif
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                                       RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+void Error_Handler(void)
+{
+    __disable_irq();
+    while (1) {
+    }
+}

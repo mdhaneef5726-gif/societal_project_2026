@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NEURO-ARM // 4-DOF STM32 + ESP32 Beast Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">4-DOF</div>
+      <div>
+        <h1>NEURO-ARM <span>BEAST CONSOLE</span></h1>
+        <p>STM32F4xxRE HAL &bull; ESP32 Wireless Wi-Fi/BT &bull; Universal Brain/File-to-Motion Engine</p>
+      </div>
+    </div>
+
+    <div class="conn-bar">
+      <span id="connPill" class="pill sim">SIMULATION</span>
+      <select id="portSelect" title="Select USB COM port, Bluetooth COM port, or ESP32 Wi-Fi"></select>
+      <input id="customTarget" type="text" placeholder="or ESP32 IP (e.g. 192.168.4.1:9000)" title="Enter COMx or ESP32 IP:port">
+      <button id="btnRefreshPorts" class="btn ghost" title="Rescan ports">&#x21bb;</button>
+      <button id="btnConnect" class="btn accent">Connect</button>
+      <button id="btnEStop" class="btn danger">E-STOP</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- LEFT COLUMN: Live 2.5D Arm Kinematic Visualizer + Individual Motor Deck -->
+    <section class="panel viz-panel">
+      <div class="panel-head">
+        <h2>LIVE KINEMATIC ARM &amp; MOTOR DECK</h2>
+        <div class="telemetry">
+          <span>TX <b id="statTx">0</b></span>
+          <span>OK <b id="statOk">0</b></span>
+          <span>ERR <b id="statErr">0</b></span>
+        </div>
+      </div>
+
+      <canvas id="armCanvas" width="560" height="270"></canvas>
+
+      <div class="quick-actions">
+        <button class="btn" data-action="home">Home Pose</button>
+        <button class="btn" data-action="claw_open">Claw Open</button>
+        <button class="btn" data-action="claw_close">Claw Close</button>
+        <button class="btn" data-action="demo_start">Pick &amp; Place Demo</button>
+        <button class="btn ghost" data-action="query">Sync (?)</button>
+      </div>
+
+      <div class="speed-row">
+        <label for="manualSpeed">Manual Move Speed</label>
+        <input id="manualSpeed" type="range" min="15" max="360" value="90">
+        <span id="manualSpeedVal">90 &deg;/s</span>
+      </div>
+
+      <div id="servoCards" class="servo-cards"></div>
+    </section>
+
+    <!-- RIGHT COLUMN: Universal Brain Signal / Any-File Extractor & Motion Streamer -->
+    <section class="panel signal-panel">
+      <div class="panel-head">
+        <h2>UNIVERSAL BRAIN SIGNAL &amp; ANY-FILE EXTRACTOR</h2>
+        <label class="toggle-inline">
+          <input id="chkAutoplay" type="checkbox" checked>
+          <span>Auto-Move Motors on Upload</span>
+        </label>
+      </div>
+
+      <div id="dropZone" class="dropzone">
+        <input id="fileInput" type="file" hidden>
+        <div class="drop-title">DROP ANY FILE HERE OR CLICK TO UPLOAD</div>
+        <div class="drop-sub">
+          Brain EEG CSV / TSV / OpenBCI / Muse &bull; EDF / BDF &bull; Excel (.xlsx) &bull; NumPy / MATLAB (.npy/.npz/.mat) &bull;
+          JSON &bull; Images (.png/.jpg/.webp) &bull; Text / PDF / DOCX &bull; Audio (.wav) &bull; Any Raw Binary
+        </div>
+      </div>
+
+      <div class="sample-bar">
+        <span>Instant Test Generators:</span>
+        <button class="chip" data-sample="eeg">8-Ch Brain EEG</button>
+        <button class="chip" data-sample="bci_csv">Motor-Imagery CSV</button>
+        <button class="chip" data-sample="image">Image Scan</button>
+        <button class="chip" data-sample="text">Text Rhythm</button>
+        <button class="chip" data-sample="audio">Audio Groove</button>
+      </div>
+
+      <div id="datasetMeta" class="dataset-meta">
+        No dataset loaded yet &mdash; drop any file above or click an Instant Test Generator.
+      </div>
+
+      <!-- Transport / Timeline Scrubber -->
+      <div class="transport">
+        <button id="btnPlay" class="btn accent">&#9654; Play</button>
+        <button id="btnPause" class="btn">&#10074;&#10074; Pause</button>
+        <button id="btnStop" class="btn ghost">&#9632; Stop</button>
+
+        <input id="scrubber" type="range" min="0" max="100" step="0.05" value="0">
+        <span id="timeLabel" class="mono">0.0s / 0.0s</span>
+
+        <select id="playSpeed" title="Playback time multiplier">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2.0x</option>
+          <option value="4">4.0x</option>
+        </select>
+
+        <label class="toggle-inline">
+          <input id="chkLoop" type="checkbox" checked>
+          <span>Loop</span>
+        </label>
+      </div>
+
+      <!-- Waveform + Servo Trajectory Oscilloscopes -->
+      <div class="scopes">
+        <div class="scope-box">
+          <div class="scope-title">EXTRACTED INPUT CHANNELS</div>
+          <canvas id="rawCanvas" width="680" height="145"></canvas>
+        </div>
+        <div class="scope-box">
+          <div class="scope-title">4-SERVO COMPUTED TRAJECTORY (0&deg;&ndash;180&deg;)</div>
+          <canvas id="motionCanvas" width="680" height="155"></canvas>
+        </div>
+      </div>
+
+      <!-- Signal-to-Servo Matrix Mapper -->
+      <div class="mapper-head">
+        <h3>SIGNAL &rarr; MOTOR MAPPING MATRIX</h3>
+        <div class="mapper-controls">
+          <label>Sample Rate (Hz)
+            <input id="inpFs" type="number" step="any" min="0.1" value="250">
+          </label>
+          <label>Smoothing
+            <input id="inpSmooth" type="range" min="0" max="0.95" step="0.05" value="0.6">
+            <span id="smoothVal">0.60</span>
+          </label>
+          <button id="btnRemap" class="btn">Apply Mapping</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="map-table">
+          <thead>
+            <tr>
+              <th>Motor</th>
+              <th>Source Channel</th>
+              <th>Feature / Brain Band</th>
+              <th>Min&deg;</th>
+              <th>Max&deg;</th>
+              <th>Invert</th>
+              <th>Snap (0/1)</th>
+            </tr>
+          </thead>
+          <tbody id="mapBody"></tbody>
+        </table>
+      </div>
+
+      <!-- Live UART / Wi-Fi Command Console -->
+      <div class="console-box">
+        <div class="console-head">
+          <span>LIVE STM32 / ESP32 COMMAND STREAM</span>
+          <form id="rawForm" class="raw-form">
+            <input id="rawInput" type="text" placeholder="Send raw command: B90, A90,110,80,180, V180, H, D1, ?">
+            <button type="submit" class="btn">Send</button>
+          </form>
+        </div>
+        <div id="logView" class="log-view"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
